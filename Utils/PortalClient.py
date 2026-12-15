@@ -53,6 +53,7 @@ def report_scheduling(
     scheduling_id: Optional[str],
     order_results: List[dict],
     scheduled_time: Optional[str] = None,
+    item_errors: Optional[List[dict]] = None,
 ) -> dict:
     """POST /api/rpa/ipiranga/agendamentos - order_results é uma lista de
     {"orderId", "scheduled", "failed"?, "observation"?, "technicalDetail"?}. O
@@ -60,7 +61,9 @@ def report_scheduling(
     = cadastro da viagem com o ID do agendamento (selo REG); não agendado =
     observação em aberto na viagem; failed = erro em aberto na viagem (selo ERRO).
     scheduled_time ("HH:MM") = horário que a Ipiranga agendou (pode diferir do planejado);
-    o portal mostra em "Carregamento na distribuidora".
+    o portal mostra em "Carregamento na distribuidora". item_errors = [{"orderId",
+    "orderItemId", "observation"}] dos produtos que ficaram de fora (ex.: sem saldo):
+    erro só nos compartimentos desses itens.
     Levanta RuntimeError (erro do item, não da execução)."""
     url = f"{base_url.rstrip('/')}/api/rpa/ipiranga/agendamentos"
     payload = {
@@ -68,6 +71,7 @@ def report_scheduling(
         "schedulingId": scheduling_id,
         "scheduledTime": scheduled_time or None,
         "orders": order_results,
+        "itemErrors": item_errors or [],
     }
     try:
         response = requests.post(url, headers=_headers(token), json=payload, timeout=REQUEST_TIMEOUT_SECONDS)
@@ -80,3 +84,108 @@ def report_scheduling(
             f"(HTTP {response.status_code}): {response.text[:300]}"
         )
     return response.json()
+
+
+def fetch_edit_trips(base_url: str, token: str) -> List[dict]:
+    """GET /api/rpa/ipiranga/edicoes - fila de edição: viagens já agendadas no
+    WAAgendamento que o usuário reabriu, alterou e liberou de novo. Mesmo formato
+    de /planejados, com isEdit, editRequestId, distributorReference (ID do
+    agendamento a alterar) e previous (o que foi enviado no último agendamento:
+    loadDate, loadTime, tractorPlate, driverName, compartments[]; nulo = sem foto)."""
+    url = f"{base_url.rstrip('/')}/api/rpa/ipiranga/edicoes"
+    try:
+        response = requests.get(url, headers=_headers(token), timeout=REQUEST_TIMEOUT_SECONDS)
+    except requests.RequestException as exc:
+        raise RPAFrameworkException(f"Falha ao conectar no Portal Bindi Log ({url}): {exc}") from exc
+
+    if response.status_code != 200:
+        raise RPAFrameworkException(
+            f"Portal Bindi Log recusou a busca da fila de edição (HTTP {response.status_code}): "
+            f"{response.text[:300]}"
+        )
+
+    try:
+        trips = response.json().get("trips", [])
+    except ValueError as exc:
+        raise RPAFrameworkException(f"Resposta inválida do Portal Bindi Log ({url}): {response.text[:300]}") from exc
+
+    print(f"[OK] {len(trips)} viagem(ns) na fila de edição do Portal Bindi Log.")
+    return trips
+
+
+def report_edit(
+    base_url: str,
+    token: str,
+    edit_request_id: int,
+    trip_id: int,
+    edited: bool,
+    observation: Optional[str] = None,
+    technical_detail: Optional[str] = None,
+    changes: Optional[str] = None,
+    scheduling_id: Optional[str] = None,
+    item_errors: Optional[List[dict]] = None,
+    scheduled_time: Optional[str] = None,
+) -> dict:
+    """POST /api/rpa/ipiranga/edicoes - resultado da edição de um agendamento.
+    edited=True: o portal fecha o pedido de edição, marca os pedidos Ipiranga da
+    viagem como agendados (selo REG) e guarda a nova foto. edited=False:
+    observation (obrigatória) vai para o usuário; a viagem só volta para a fila
+    depois que ele corrigir e liberar de novo ou pedir "Tentar de novo".
+    Levanta RuntimeError (erro do item, não da execução)."""
+    url = f"{base_url.rstrip('/')}/api/rpa/ipiranga/edicoes"
+    payload = {
+        "editRequestId": edit_request_id,
+        "tripId": trip_id,
+        "edited": edited,
+        "observation": observation or None,
+        "technicalDetail": technical_detail or None,
+        "changes": changes or None,
+        "distributorReference": scheduling_id or None,
+        "itemErrors": item_errors or [],
+        # Horário "HH:MM" que a Ipiranga agendou (pode ser o mais próximo do planejado).
+        "scheduledTime": scheduled_time or None,
+    }
+    try:
+        response = requests.post(url, headers=_headers(token), json=payload, timeout=REQUEST_TIMEOUT_SECONDS)
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Falha ao conectar no Portal Bindi Log ({url}): {exc}") from exc
+
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"Portal Bindi Log recusou o resultado da edição {edit_request_id} da viagem {trip_id} "
+            f"(HTTP {response.status_code}): {response.text[:300]}"
+        )
+    return response.json()
+
+
+def report_processing(
+    base_url: str,
+    token: str,
+    trip_id: int,
+    processing: bool,
+    action: str,
+    step: Optional[str] = None,
+    start: bool = False,
+    timeout: int = REQUEST_TIMEOUT_SECONDS,
+    progress: Optional[int] = None,
+) -> None:
+    """POST /api/rpa/ipiranga/processando - liga (processing=True) ou desliga o selo
+    PROCESSANDO da viagem no quadro (mesma animação da Vibra). action = 'register' ou
+    'edit'; step = etapa atual, mostrada embaixo do selo; start=True marca o início da
+    viagem (zera o tempo decorrido); progress = percentual 0-100 da barra.
+    Levanta RuntimeError; quem chama só avisa (o selo não pode parar o agendamento)."""
+    url = f"{base_url.rstrip('/')}/api/rpa/ipiranga/processando"
+    payload = {"tripId": trip_id, "processing": processing, "action": action, "start": start}
+    if step:
+        payload["step"] = step[:200]
+    if progress is not None:
+        payload["progress"] = progress
+    try:
+        response = requests.post(url, headers=_headers(token), json=payload, timeout=timeout)
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Falha ao conectar no Portal Bindi Log ({url}): {exc}") from exc
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"Portal Bindi Log recusou o status de processamento da viagem {trip_id} "
+            f"(HTTP {response.status_code}): {response.text[:300]}"
+        )

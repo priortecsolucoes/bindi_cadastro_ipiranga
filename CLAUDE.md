@@ -37,12 +37,20 @@ Fluxo por programação (`Automation/IpirangaPortal.py`) - **segue o passo a pas
 "Fluxo Cadastro de Transporte - Distribuidora Ipiranga" (`docs contexto/ER Bindi Log - Portal Gestao
 de Pedidos V1 1.docx`, imagem `word/media/image5.png`):
 Login > 1 Tela Principal/Filiais (ícone de ficha na linha da **Base de Betim**) > 2 "Alocar Pedido" >
-3 Filtros (Tipo de Operação = FOB, Situação = Apenas Liberados, Data Inicial = data de carga da
-viagem, Data Final = data de carga + 5 - a ER diz hoje .. hoje + 2; alterado a pedido) + Lupa > 4 Marca os pedidos do mesmo motorista/caminhão + "Alocar Pedido" > 5 Data Saída +
+3 Filtros (Tipo de Operação = FOB, Situação = Apenas Liberados, 1ª pesquisa = data de carga - 4 ..
+data de carga; se algum pedido não aparecer, 2ª pesquisa = data de carga .. data de carga + 4 (a Ipiranga aceita no máximo 5 dias no filtro) - a ER diz
+hoje .. hoje + 2; alterado a pedido) + Lupa > 4 Marca os pedidos do mesmo motorista/caminhão + "Alocar Pedido" > 5 Data Saída +
 Placa + lupa da placa (preenche campos) > 6 Motorista > 7 Horário (combo Horários) > 8 Para cada
 pedido: rádio da linha **'Registrado'**; se só houver **'Em Análise'**, usa essa mesmo assim e registra
-observação; define produto <-> compartimento; **saldo insuficiente** registra observação (pedido não
-programado) > 9 Confirmar (popup de compartimento vazio > "Sim") > salva o ID do agendamento.
+observação; define produto <-> compartimento; **produto sem saldo** ("Produto não possui mais saldo
+disponível") -> limpa só aquele compartimento e segue: a viagem é agendada com o que tem saldo e o portal
+recebe `itemErrors: [{orderId, orderItemId, compartmentNumber, observation}]` - ERRO só no compartimento que ficou
+de fora (`order_event.order_item_id` + `compartment_number`, migrações 043/044 do portal; na edição o saldo da
+grade não é usado - ele desconta o próprio agendamento - e só a resposta da Ipiranga decide; "Tentar de novo" abre a edição para carregar o item);
+pedido sem nenhum produto com saldo fica não programado. Antes, o saldo do pedido (grade "Pedidos Selecionados",
+`td[nome-coluna=saldo]`) limita quantos compartimentos são preenchidos; se a Ipiranga ainda disser "sem saldo"
+para um produto depois de outros, limpa os compartimentos do pedido e seleciona de novo começando por ele
+(`_fill_order_compartments`). Vale também na edição > 9 Confirmar (popup de compartimento vazio > "Sim") > salva o ID do agendamento.
 
 Entrada: Portal Bindi Log `GET /api/rpa/ipiranga/planejados?days=N` (Bearer `PORTAL_API_TOKEN` =
 `RPA_API_TOKEN` do portal; `PORTAL_PENDING_DAYS`, padrão 3). Mesmo critério de "planejado" do
@@ -53,9 +61,10 @@ A Base de Retiro não existe no portal: padrão `Base De Betim` (ER), override e
 Override para testes: `PROGRAMACOES_PATH` (JSON, formato em `programacoes.example.json`); com ele
 o portal não é consultado nem recebe resultado.
 
-Horário (passo 7, `_select_schedule_time`): prefere a opção igual ao `loadTime` ou que começa nele;
-só se não houver, uma que apenas o contém (ex.: faixa "07:30 - 08:00"). O início da opção selecionada
-é o horário agendado de fato e vai ao portal em `scheduledTime` (gravado em
+Horário (passo 7, `_select_schedule_time`, combo `#horarios`): a opção que começa no `loadTime`; se não houver,
+a livre mais próxima a até 60 min (no empate, a mais cedo - mesma regra da Vibra); fora disso, erro. Na edição o
+combo abre vazio e é escolhido sempre (horário mudou -> o novo; senão o já aceito, `distributorScheduledTime`). O
+início da opção selecionada é o horário agendado de fato e vai ao portal em `scheduledTime` (gravado em
 `trip_loading.distributor_scheduled_time`, migração 034; o quadro de viagens mostra o agendado e o
 planejado quando diferem) e ao CSV ("Agendado às HH:MM (planejado HH:MM)").
 Retorno: `POST /api/rpa/ipiranga/agendamentos` com `{ tripId, schedulingId, scheduledTime?, orders: [{ orderId,
@@ -72,8 +81,31 @@ Saída local: `agendamentos_ipiranga.csv` (status `AGENDADO`, `CONFIRMADO_SEM_ID
 `failed: true`, a mensagem tratada (`SchedulingError.user_message`, ou mensagem genérica de falha
 técnica) e `technicalDetail`: erro em aberto **na viagem** (selo ERRO + quadro com a mensagem,
 "Detalhes técnicos" e "Tentar de novo"); a viagem só volta no `planejados` depois de alterada e
-liberada de novo (`trip.updated_at` posterior ao erro) ou de "Tentar de novo". Viagem já agendada
-que é reaberta e liberada de novo **não** volta (a fila de edição do portal é só da Vibra).
+liberada de novo (`trip.updated_at` posterior ao erro) ou de "Tentar de novo".
+
+**Edição** (fila de edição do portal, depois dos agendamentos novos na mesma sessão): viagem já
+agendada que o usuário reabriu, alterou e liberou de novo vem de `GET /api/rpa/ipiranga/edicoes`
+(`isEdit`, `editRequestId`, `distributorReference` = ID do agendamento, `previous` = foto do que foi
+enviado no último agendamento/edição - `trip_registration_signature.snapshot`, migração 042 do
+portal; a assinatura da Ipiranga inclui o motorista). `GetDataModule._edit_changes` compara a foto
+com a viagem atual e `IpirangaPortal.edit_scheduling` (fluxo de `automacao_agendamento.py`: Gestão da
+Agenda > ícone da base > data ANTIGA > checkbox do ID > Editar Agendamento > Editar Alocação) altera
+**só o que mudou**: motorista -> só o motorista; caminhão -> limpa os compartimentos, troca placa/
+veículo e realoca todos (o motorista é reescolhido só se o combo perdeu o valor); compartimento ->
+limpa/preenche só ele. Data, horário e inclusão/retirada de pedido não passam pela "Editar Alocação":
+viram erro para o usuário fazer na Ipiranga. Nada mudou -> não abre a Ipiranga e só fecha a edição.
+Sem foto (agendado antes da 042) -> refaz veículo, motorista e compartimentos. Depois do Confirmar a
+Ipiranga pede Motivo/Justificativa (`ipp-modal-justificativa-edicao`): motivo sempre "Ajuste do Volume" (o
+combo abre fechado - clicar antes) e justificativa "Alterado: <mudanças>. Solicitado por <usuário que liberou a
+edição, `editRequestedBy`> via Priortec." Retorno em
+`POST /api/rpa/ipiranga/edicoes` (`edited`, `changes` | `observation` + `technicalDetail`); CSV
+status `EDITADO` (detail "Edição N | ...").
+
+**Selo PROCESSANDO** (mesma animação da Vibra): enquanto trabalha numa viagem o bot envia a etapa atual e o
+percentual a `POST /api/rpa/ipiranga/processando` (`report_step` + constantes `PROGRESS_*` em
+`IpirangaPortal.py`, `_set_processing`/`_step_sender` no `ProcessModule`; tabela `trip_rpa_processing` do portal).
+O login aparece como etapa da 1ª viagem; o resultado em `/agendamentos` ou `/edicoes` apaga a marca, e o
+`ProcessModule` a apaga de novo no fim de cada viagem (cobre retorno que falhou).
 
 **Pendências:**
 - Só a tela de login foi inspecionada (`#codigoUsuario`, `#senha`). Os seletores das telas
@@ -87,17 +119,18 @@ Python 3.11+, `selenium`, `python-dotenv`, `requests`.
 ```
 ├── main.py                          ← orquestrador (INIT → GET_DATA → PROCESS → END)
 ├── ipiranga_agendamento.py          ← protótipo original (referência)
+├── automacao_agendamento.py         ← protótipo da edição (referência; integrado em IpirangaPortal.edit_scheduling)
 ├── Framework/
 │   ├── InitModule.py                ← valida .env, credenciais e pré-requisitos
-│   ├── GetDataModule.py             ← viagens planejadas do portal (ou PROGRAMACOES_PATH)
+│   ├── GetDataModule.py             ← viagens planejadas + fila de edição do portal (ou PROGRAMACOES_PATH)
 │   ├── ProcessModule.py             ← login → para cada viagem aloca, confirma e reporta ao portal
 │   ├── EndModule.py                 ← finalização (fecha o CSV, imprime resumo)
 │   └── RPAFrameworkException.py     ← exceção controlada
 ├── Automation/
-│   └── IpirangaPortal.py            ← passos Selenium (login + alocação de pedidos)
+│   └── IpirangaPortal.py            ← passos Selenium (login + alocação de pedidos + edição do agendamento)
 ├── Utils/
 │   ├── DriverFactory.py             ← cria o Chrome WebDriver (perfil persistente + cookies, padrão Bindi - Vibra)
-│   └── PortalClient.py              ← cliente HTTP do Portal Bindi Log (planejados + agendamentos)
+│   └── PortalClient.py              ← cliente HTTP do Portal Bindi Log (planejados + agendamentos + edições)
 ├── Log/
 │   └── LogModule.py                 ← grava o resultado em agendamentos_ipiranga.csv
 ├── programacoes.example.json

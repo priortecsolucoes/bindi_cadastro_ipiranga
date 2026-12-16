@@ -168,14 +168,18 @@ def report_processing(
     start: bool = False,
     timeout: int = REQUEST_TIMEOUT_SECONDS,
     progress: Optional[int] = None,
+    deletion_request_id: Optional[int] = None,
 ) -> None:
     """POST /api/rpa/ipiranga/processando - liga (processing=True) ou desliga o selo
     PROCESSANDO da viagem no quadro (mesma animação da Vibra). action = 'register' ou
     'edit'; step = etapa atual, mostrada embaixo do selo; start=True marca o início da
     viagem (zera o tempo decorrido); progress = percentual 0-100 da barra.
+    deletion_request_id = andamento de uma exclusão (a viagem já foi apagada no portal).
     Levanta RuntimeError; quem chama só avisa (o selo não pode parar o agendamento)."""
     url = f"{base_url.rstrip('/')}/api/rpa/ipiranga/processando"
     payload = {"tripId": trip_id, "processing": processing, "action": action, "start": start}
+    if deletion_request_id is not None:
+        payload["deletionRequestId"] = deletion_request_id
     if step:
         payload["step"] = step[:200]
     if progress is not None:
@@ -189,3 +193,55 @@ def report_processing(
             f"Portal Bindi Log recusou o status de processamento da viagem {trip_id} "
             f"(HTTP {response.status_code}): {response.text[:300]}"
         )
+
+
+def fetch_deletion_requests(base_url: str, token: str) -> List[dict]:
+    """GET /api/rpa/ipiranga/exclusoes - fila de exclusão: quadros já agendados na
+    Ipiranga que foram excluídos no portal. Cada um traz deletionRequestId, tripId,
+    distributorReference (ID do agendamento), loadDate, tractorPlate e requestedBy."""
+    url = f"{base_url.rstrip('/')}/api/rpa/ipiranga/exclusoes"
+    try:
+        response = requests.get(url, headers=_headers(token), timeout=REQUEST_TIMEOUT_SECONDS)
+    except requests.RequestException as exc:
+        raise RPAFrameworkException(f"Falha ao conectar no Portal Bindi Log ({url}): {exc}") from exc
+    if response.status_code != 200:
+        raise RPAFrameworkException(
+            f"Portal Bindi Log recusou a busca da fila de exclusão (HTTP {response.status_code}): {response.text[:300]}"
+        )
+    try:
+        deletions = response.json().get("deletions", [])
+    except ValueError as exc:
+        raise RPAFrameworkException(f"Resposta inválida do Portal Bindi Log ({url}): {response.text[:300]}") from exc
+    print(f"[OK] {len(deletions)} exclusão(ões) na fila do Portal Bindi Log.")
+    return deletions
+
+
+def report_deletion(
+    base_url: str,
+    token: str,
+    deletion_request_id: int,
+    deleted: bool,
+    observation: Optional[str] = None,
+    technical_detail: Optional[str] = None,
+) -> dict:
+    """POST /api/rpa/ipiranga/exclusoes - resultado da exclusão de um agendamento.
+    deleted=True: excluído (ou já não estava na Ipiranga; observation opcional).
+    deleted=False: observation (obrigatória) vai para o usuário.
+    Levanta RuntimeError (erro do item, não da execução)."""
+    url = f"{base_url.rstrip('/')}/api/rpa/ipiranga/exclusoes"
+    payload = {
+        "deletionRequestId": deletion_request_id,
+        "deleted": deleted,
+        "observation": observation or None,
+        "technicalDetail": technical_detail or None,
+    }
+    try:
+        response = requests.post(url, headers=_headers(token), json=payload, timeout=REQUEST_TIMEOUT_SECONDS)
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Falha ao conectar no Portal Bindi Log ({url}): {exc}") from exc
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"Portal Bindi Log recusou o resultado da exclusão {deletion_request_id} "
+            f"(HTTP {response.status_code}): {response.text[:300]}"
+        )
+    return response.json()

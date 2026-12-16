@@ -101,6 +101,16 @@ edição, `editRequestedBy`> via Priortec." Retorno em
 `POST /api/rpa/ipiranga/edicoes` (`edited`, `changes` | `observation` + `technicalDetail`); CSV
 status `EDITADO` (detail "Edição N | ...").
 
+**Exclusão** (fila de exclusão do portal, por último na sessão): quadro já agendado que foi excluído no
+portal ("Excluir quadro") vem de `GET /api/rpa/ipiranga/exclusoes` (`deletionRequestId`, `distributorReference`
+= ID do agendamento, `loadDate`, `requestedBy`). `IpirangaPortal.delete_scheduling`: Gestão da Agenda > base >
+data > checkbox do ID (`_select_scheduling_in_agenda`, o mesmo trecho da edição) > lixeira `#btn-remover` > modal
+"Excluir Agendamento N": motivo "Edição - Alteração do pré-agendamento" (combo `#motivo`, clicar antes) e
+justificativa "Excluído por <usuário> via Priortec." > Confirmar. Agendamento fora da grade na data = já
+excluído (vai como excluído, com observação). Lixeira desabilitada (ex.: faturado/carregado) = erro para o
+usuário. Retorno em `POST /api/rpa/ipiranga/exclusoes` (`deleted`, `observation`, `technicalDetail`); CSV
+status `EXCLUIDO` (detail "Exclusão N | ..."); andamento no quadro via `processando` com `deletionRequestId`.
+
 **Selo PROCESSANDO** (mesma animação da Vibra): enquanto trabalha numa viagem o bot envia a etapa atual e o
 percentual a `POST /api/rpa/ipiranga/processando` (`report_step` + constantes `PROGRESS_*` em
 `IpirangaPortal.py`, `_set_processing`/`_step_sender` no `ProcessModule`; tabela `trip_rpa_processing` do portal).

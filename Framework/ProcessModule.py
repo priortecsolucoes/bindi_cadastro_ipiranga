@@ -6,12 +6,15 @@ uma programação não interrompe as demais.
 Depois dos agendamentos novos, na mesma sessão, vem a fila de edição (itens com
 "is_edit"): viagem já agendada que o usuário reabriu, alterou e liberou de novo.
 O agendamento existente é aberto em Gestão da Agenda > Editar Alocação e só o que
-mudou é alterado; o resultado volta em POST /api/rpa/ipiranga/edicoes."""
+mudou é alterado; o resultado volta em POST /api/rpa/ipiranga/edicoes. Por último a
+fila de exclusão ("is_deletion"): quadro já agendado que foi excluído no portal -
+lixeira na Gestão da Agenda; resultado em POST /api/rpa/ipiranga/exclusoes."""
 
 from typing import List, Optional
 
 from Automation.IpirangaPortal import (
     SchedulingError,
+    delete_scheduling,
     edit_scheduling,
     login,
     open_allocation,
@@ -22,6 +25,7 @@ from Framework.InitModule import BotConfig
 from Framework.RPAFrameworkException import RPAFrameworkException
 from Log.LogModule import (
     STATUS_CONFIRMED_WITHOUT_ID,
+    STATUS_DELETED,
     STATUS_EDITED,
     STATUS_ERROR,
     STATUS_NOT_SCHEDULED,
@@ -31,7 +35,7 @@ from Log.LogModule import (
     LogModule,
 )
 from Utils.DriverFactory import create_driver, load_cookies, save_cookies
-from Utils.PortalClient import report_edit, report_processing, report_scheduling
+from Utils.PortalClient import report_deletion, report_edit, report_processing, report_scheduling
 
 COOKIES_PATH = "ipiranga_cookies.json"
 # Cada etapa enviada ao quadro do portal espera no máximo isto (a etapa é só informativa).
@@ -43,6 +47,10 @@ TECHNICAL_ERROR_MESSAGE = (
 TECHNICAL_EDIT_ERROR_MESSAGE = (
     "Falha técnica do agente ao editar o agendamento {scheduling_id} no Portal Ipiranga. Faça a alteração "
     "manualmente se for urgente e acione o suporte da automação."
+)
+TECHNICAL_DELETION_ERROR_MESSAGE = (
+    "Falha técnica do agente ao excluir o agendamento {scheduling_id} no Portal Ipiranga. Exclua manualmente "
+    "na Ipiranga se for urgente e acione o suporte da automação."
 )
 
 
@@ -61,8 +69,8 @@ def process_items(items: List[dict], config: BotConfig, log_module: LogModule) -
         chrome_binary_path=config.chrome_binary_path,
     )
 
-    # Agendamentos novos primeiro, depois as edições.
-    items = sorted(items, key=lambda item: 1 if item.get("is_edit") else 0)
+    # Agendamentos novos primeiro, depois as edições e por último as exclusões.
+    items = sorted(items, key=lambda item: 2 if item.get("is_deletion") else 1 if item.get("is_edit") else 0)
     logged_in = False
     # O login vale para a sessão inteira; no quadro ele aparece como etapa da 1ª viagem.
     first_trip = items[0] if _shows_processing(items[0]) else None
@@ -85,7 +93,9 @@ def process_items(items: List[dict], config: BotConfig, log_module: LogModule) -
             if item is not first_trip:
                 _set_processing(config, item, True)
             try:
-                if item.get("is_edit"):
+                if item.get("is_deletion"):
+                    _process_deletion(driver, home_url, config, item, index, len(items), log_module)
+                elif item.get("is_edit"):
                     _process_edit(driver, home_url, config, item, index, len(items), log_module)
                 else:
                     _process_schedule(driver, home_url, config, item, index, len(items), log_module)
@@ -171,6 +181,57 @@ def _process_schedule(driver, home_url: str, config: BotConfig, item: dict, inde
         scheduling_id=result["scheduling_id"] or "",
         detail=detail,
     )
+
+def _process_deletion(
+    driver, home_url: str, config: BotConfig, item: dict, index: int, total: int, log_module: LogModule
+) -> None:
+    deletion_label = f"Exclusão {item['deletion_request_id']}"
+    scheduling_label = item.get("scheduling_id") or "(sem ID)"
+    print(
+        f"[INFO] {deletion_label} {index}/{total}: viagem {item.get('trip_id')} | agendamento {scheduling_label} | "
+        f"placa {item['plate'] or '-'} | {item['load_date']} | excluído por {item.get('requested_by') or '-'}"
+    )
+    try:
+        result = delete_scheduling(driver, home_url, item)
+    except Exception as exc:  # noqa: BLE001 - erro por exclusão não pode parar o loop
+        screenshot_path = _save_screenshot(driver, f"erro_exclusao_{index}.png")
+        user_message = (
+            exc.user_message if isinstance(exc, SchedulingError)
+            else TECHNICAL_DELETION_ERROR_MESSAGE.format(scheduling_id=scheduling_label)
+        )
+        technical_detail = f"{exc} (screenshot: {screenshot_path})"
+        print(f"[ERRO] Falha na exclusão do agendamento {scheduling_label}: {user_message}")
+        print(f"[INFO]   Detalhe técnico: {technical_detail}")
+        detail = f"{deletion_label} | {user_message} | Detalhe técnico: {technical_detail}"
+        try:
+            report_deletion(
+                config.portal_api_url, config.portal_api_token, item["deletion_request_id"], False,
+                observation=user_message, technical_detail=technical_detail[:1000],
+            )
+            print(f"[OK] Erro da exclusão {item['deletion_request_id']} informado ao Portal Bindi Log.")
+        except Exception as report_exc:  # noqa: BLE001 - registra no CSV e segue
+            print(f"[ERRO] Falha ao informar o erro da exclusão {item['deletion_request_id']} ao Portal Bindi Log: {report_exc}")
+            detail = f"{detail} | Retorno ao portal falhou: {report_exc}"
+        log_module.write_result(item, STATUS_ERROR, scheduling_id=item.get("scheduling_id") or "", detail=detail)
+        return
+
+    detail = f"{deletion_label} | {result['note'] or 'Agendamento excluído na Ipiranga'}"
+    if item.get("dry_run"):
+        log_module.write_result(item, STATUS_SIMULATED, scheduling_id=item.get("scheduling_id") or "", detail=detail)
+        return
+    status = STATUS_DELETED
+    try:
+        report_deletion(
+            config.portal_api_url, config.portal_api_token, item["deletion_request_id"], True,
+            observation=result["note"] or None,
+        )
+        print(f"[OK] Resultado da exclusão {item['deletion_request_id']} enviado ao Portal Bindi Log.")
+    except Exception as exc:  # noqa: BLE001 - já excluído na Ipiranga; a exclusão volta no próximo ciclo e só confere
+        print(f"[ERRO] Agendamento {scheduling_label} excluído na Ipiranga, mas o retorno ao Portal Bindi Log falhou: {exc}")
+        detail = f"{detail} | Retorno ao portal falhou: {exc}"
+        status = STATUS_REPORT_FAILED
+    log_module.write_result(item, status, scheduling_id=item.get("scheduling_id") or "", detail=detail)
+
 
 def _process_edit(driver, home_url: str, config: BotConfig, item: dict, index: int, total: int, log_module: LogModule) -> None:
     edit_label = f"Edição {item['edit_request_id']}"
@@ -310,7 +371,7 @@ def _report_error_to_portal(config: BotConfig, item: dict, user_message: str, te
 
 def _shows_processing(item: dict) -> bool:
     # Sem viagem (programação simulada ou PROGRAMACOES_PATH) não há quadro no portal.
-    return bool(item.get("trip_id"))
+    return bool(item.get("trip_id")) or bool(item.get("deletion_request_id"))
 
 
 def _set_processing(config: BotConfig, item: dict, processing: bool) -> None:
@@ -320,16 +381,21 @@ def _set_processing(config: BotConfig, item: dict, processing: bool) -> None:
     set_step_reporter(None)
     if not _shows_processing(item):
         return
-    action = "edit" if item.get("is_edit") else "register"
-    first_step = "Iniciando a alteração do agendamento" if item.get("is_edit") else "Iniciando o agendamento"
+    if item.get("is_deletion"):
+        action, first_step = "delete", "Iniciando a exclusão do agendamento"
+    elif item.get("is_edit"):
+        action, first_step = "edit", "Iniciando a alteração do agendamento"
+    else:
+        action, first_step = "register", "Iniciando o agendamento"
     try:
         report_processing(
-            config.portal_api_url, config.portal_api_token, item["trip_id"], processing, action,
+            config.portal_api_url, config.portal_api_token, item.get("trip_id"), processing, action,
             step=first_step if processing else None, start=processing, progress=0 if processing else None,
+            deletion_request_id=item.get("deletion_request_id"),
         )
     except Exception as exc:  # noqa: BLE001 - só o selo do quadro
         state = "processando" if processing else "fim do processamento"
-        print(f"[AVISO] Não foi possível marcar a viagem {item['trip_id']} como {state} no portal: {exc}")
+        print(f"[AVISO] Não foi possível marcar a viagem {item.get('trip_id')} como {state} no portal: {exc}")
         return
     if processing:
         set_step_reporter(_step_sender(config, item, action))
@@ -348,8 +414,9 @@ def _step_sender(config: BotConfig, item: dict, action: str):
             state["progress"] = max(state["progress"], min(int(progress), 100))
         try:
             report_processing(
-                config.portal_api_url, config.portal_api_token, item["trip_id"], True, action,
+                config.portal_api_url, config.portal_api_token, item.get("trip_id"), True, action,
                 step=text, progress=state["progress"], timeout=STEP_REQUEST_TIMEOUT_SECONDS,
+                deletion_request_id=item.get("deletion_request_id"),
             )
         except Exception:
             state["enabled"] = False

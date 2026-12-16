@@ -934,6 +934,17 @@ JUSTIFICATION_CONFIRM_XPATH = (
 )
 # Motivo usado em toda edição feita pelo robô (pedido da operação).
 EDIT_REASON = "Ajuste do Volume"
+# Exclusão (confirmado via DOM): lixeira <a id="btn-remover" ng-click="vm.excluirAgendamento()">
+# (desabilitada até marcar um agendamento que pode ser excluído) e modal "Excluir Agendamento N"
+# com o mesmo combo Motivo (select#motivo) e textarea#justificativa.
+DELETE_SCHEDULING_BUTTON_ID = "btn-remover"
+DELETE_REASON = "Edição - Alteração do pré-agendamento"
+REASON_SELECT_ID = "motivo"
+REASON_MODAL_CONFIRM_XPATH = (
+    "./ancestor::*[contains(@class,'modal-window') or self::ipp-modal][1]"
+    "//div[contains(@class,'modal-footer')]//*[self::a or self::button][contains(normalize-space(.),'Confirmar')]"
+)
+PROGRESS_DELETE = 60
 # Quanto esperar o popup "Sim" (compartimento vazio) ou o modal de justificativa depois de Confirmar.
 AFTER_CONFIRM_WAIT_SECONDS = 10
 JUSTIFICATION_MAX_LENGTH = 900
@@ -1128,6 +1139,106 @@ def _fill_edit_justification(driver: webdriver.Chrome, justification: str) -> No
     print("[OK] Justificativa da edição confirmada.")
 
 
+def delete_scheduling(driver: webdriver.Chrome, home_url: str, item: dict, timeout: int = DEFAULT_TIMEOUT) -> dict:
+    """Exclui o agendamento de uma viagem excluída no portal: Gestão da Agenda > base >
+    data > marca o ID > lixeira > Motivo "Edição - Alteração do pré-agendamento" +
+    justificativa "Excluído por <usuário> via Priortec." > Confirmar.
+    Devolve {"deleted": True, "note"}; note preenchido quando o agendamento já não
+    estava na Gestão da Agenda (nada a excluir)."""
+    scheduling_id = item.get("scheduling_id")
+    if not scheduling_id:
+        raise SchedulingError(
+            "O quadro foi excluído no portal, mas o ID do agendamento na Ipiranga não foi registrado - o robô não "
+            "consegue localizar o agendamento. Exclua manualmente na Ipiranga."
+        )
+    found = _select_scheduling_in_agenda(
+        driver, home_url, item["pickup_base"], item["load_date"], scheduling_id, timeout, missing_ok=True
+    )
+    if not found:
+        note = (
+            f"Agendamento {scheduling_id} não encontrado na Gestão da Agenda da Ipiranga em {item['load_date']} - "
+            "já estava excluído."
+        )
+        print(f"[AVISO] {note}")
+        return {"deleted": True, "note": note}
+
+    try:
+        WebDriverWait(driver, EDITABLE_WAIT_SECONDS).until(
+            lambda d: "disabled" not in (d.find_element(By.ID, DELETE_SCHEDULING_BUTTON_ID).get_attribute("class") or "")
+        )
+    except TimeoutException as exc:
+        raise SchedulingError(
+            f"O agendamento {scheduling_id} não pode ser excluído na Ipiranga (lixeira desabilitada - a situação "
+            "dele não permite exclusão, ex.: já faturado/carregado). Trate manualmente com a Ipiranga."
+        ) from exc
+
+    print(f"[INFO] Excluindo o agendamento {scheduling_id} (lixeira)")
+    report_step(f"Excluindo o agendamento {scheduling_id} na Ipiranga", PROGRESS_DELETE)
+    stale_errors = set(_visible_error_messages(driver))
+    _click(driver, By.ID, DELETE_SCHEDULING_BUTTON_ID)
+    requester = (item.get("requested_by") or "").strip() or "usuário do Portal Bindi Log"
+    if item.get("dry_run"):
+        print("[AVISO] Exclusão simulada (dry_run): parando no modal de exclusão - nada foi excluído na Ipiranga.")
+        return {"deleted": False, "note": "simulação"}
+    report_step("Informando o motivo e a justificativa da exclusão", PROGRESS_CONFIRM)
+    _fill_reason_modal(driver, DELETE_REASON, f"Excluído por {requester} via Priortec.")
+
+    errors = [m for m in _visible_error_messages(driver) if m not in stale_errors]
+    if errors:
+        raise SchedulingError(f"A Ipiranga recusou a exclusão do agendamento {scheduling_id}: {' | '.join(errors)}")
+    try:
+        WebDriverWait(driver, timeout).until_not(
+            lambda d: d.find_elements(By.XPATH, SCHEDULING_CHECKBOX_XPATH.format(scheduling_id=scheduling_id))
+        )
+    except TimeoutException:
+        print(f"[AVISO] O agendamento {scheduling_id} ainda aparece na grade depois de excluir - conferir na Ipiranga.")
+    print(f"[OK] Agendamento {scheduling_id} excluído na Ipiranga.")
+    return {"deleted": True, "note": ""}
+
+
+def _fill_reason_modal(driver: webdriver.Chrome, reason: str, justification: str) -> None:
+    """Modal Motivo/Justificativa da Ipiranga (exclusão): combo select#motivo (abre
+    fechado - clicar antes), textarea#justificativa e o Confirmar do mesmo modal. A
+    página guarda outros modais com os mesmos ids escondidos: vale o visível."""
+    print(f"[INFO] Motivo '{reason}' | Justificativa: {justification}")
+
+    def visible(by, locator):
+        return lambda d: next((e for e in d.find_elements(by, locator) if e.is_displayed()), False)
+
+    try:
+        reason_select = WebDriverWait(driver, DEFAULT_TIMEOUT).until(visible(By.ID, REASON_SELECT_ID))
+    except TimeoutException as exc:
+        raise RuntimeError(f"Modal de exclusão (Motivo/Justificativa) não abriu. {_page_diagnosis(driver)}") from exc
+    _js_click(driver, reason_select)
+    wanted = normalize_text(reason)
+    try:
+        option = WebDriverWait(driver, DEFAULT_TIMEOUT).until(
+            lambda d: next((o for o in Select(reason_select).options if normalize_text(o.text) == wanted), False)
+            or next((o for o in Select(reason_select).options if wanted in normalize_text(o.text)), False)
+        )
+    except TimeoutException as exc:
+        options = [o.text.strip() for o in Select(reason_select).options]
+        raise RuntimeError(f"Motivo '{reason}' não encontrado no modal. Opções: {options}") from exc
+    Select(reason_select).select_by_visible_text(option.text)
+    _wait_loading(driver)
+
+    text_area = WebDriverWait(driver, DEFAULT_TIMEOUT).until(visible(By.ID, JUSTIFICATION_TEXT_ID))
+    text_area.clear()
+    text_area.send_keys(justification)
+
+    confirm_buttons = [b for b in text_area.find_elements(By.XPATH, REASON_MODAL_CONFIRM_XPATH) if b.is_displayed()]
+    if not confirm_buttons:
+        raise RuntimeError(f"Botão Confirmar do modal Motivo/Justificativa não encontrado. {_page_diagnosis(driver)}")
+    _js_click(driver, confirm_buttons[0])
+    _wait_loading(driver)
+    try:
+        WebDriverWait(driver, DEFAULT_TIMEOUT).until_not(
+            lambda d: any(e.is_displayed() for e in d.find_elements(By.ID, JUSTIFICATION_TEXT_ID))
+        )
+    except TimeoutException as exc:
+        raise RuntimeError(f"Modal Motivo/Justificativa não fechou depois de Confirmar. {_page_diagnosis(driver)}") from exc
+
+
 def _check_editable_changes(item: dict) -> None:
     """A tela "Editar Alocação" troca veículo, motorista, horário e produtos dos
     compartimentos; data e pedidos do agendamento não passam por ela."""
@@ -1159,18 +1270,25 @@ def _describe_compartment(value: Optional[tuple]) -> str:
     return f"{value[1]} (pedido {value[0]})" if value else "vazio"
 
 
-def _open_scheduling_for_edit(
-    driver: webdriver.Chrome, home_url: str, pickup_base: str, scheduling_date: str, scheduling_id: str, timeout: int
-) -> None:
+def _select_scheduling_in_agenda(
+    driver: webdriver.Chrome,
+    home_url: str,
+    pickup_base: str,
+    scheduling_date: str,
+    scheduling_id: str,
+    timeout: int,
+    missing_ok: bool = False,
+) -> bool:
     """Gestão da Agenda > ícone de lista da Base de Retiro > data do agendamento >
-    marca o agendamento pelo ID > Editar Agendamento > Editar Alocação."""
+    marca o agendamento pelo ID (coluna 2 da grade). Devolve False só com missing_ok e
+    o agendamento fora da grade nessa data (na exclusão: já excluído)."""
     driver.get(home_url)
     try:
         WebDriverWait(driver, timeout).until(_is_logged_in)
     except TimeoutException as exc:
         raise RuntimeError(f"Tela principal do portal não carregou. {_page_diagnosis(driver)}") from exc
 
-    print(f"[INFO] Edição 1. Gestão da Agenda > base {pickup_base}")
+    print(f"[INFO] Gestão da Agenda > base {pickup_base}")
     report_step(f"Abrindo a Gestão da Agenda da base {pickup_base}", PROGRESS_BASE)
     _click(driver, By.XPATH, SCHEDULE_MANAGEMENT_MENU_XPATH)
     try:
@@ -1184,7 +1302,7 @@ def _open_scheduling_for_edit(
     _js_click(driver, icon)
     _wait_loading(driver)
 
-    print(f"[INFO] Edição 2. Data {scheduling_date} > agendamento {scheduling_id}")
+    print(f"[INFO] Data {scheduling_date} > agendamento {scheduling_id}")
     report_step(f"Procurando o agendamento {scheduling_id} em {scheduling_date}", PROGRESS_FILTER)
     try:
         date_field = WebDriverWait(driver, timeout).until(EC.presence_of_element_located((By.ID, SCHEDULE_DATE_ID)))
@@ -1208,6 +1326,8 @@ def _open_scheduling_for_edit(
             EC.presence_of_element_located((By.XPATH, SCHEDULING_CHECKBOX_XPATH.format(scheduling_id=scheduling_id)))
         )
     except TimeoutException as exc:
+        if missing_ok:
+            return False
         raise SchedulingError(
             f"Agendamento {scheduling_id} não encontrado na Gestão da Agenda da Ipiranga em {scheduling_date}. "
             "Confira se ele ainda existe (pode ter sido cancelado ou já carregado).",
@@ -1215,6 +1335,15 @@ def _open_scheduling_for_edit(
         ) from exc
     if not checkbox.is_selected():
         _js_click(driver, checkbox)
+    return True
+
+
+def _open_scheduling_for_edit(
+    driver: webdriver.Chrome, home_url: str, pickup_base: str, scheduling_date: str, scheduling_id: str, timeout: int
+) -> None:
+    """Gestão da Agenda > ícone de lista da Base de Retiro > data do agendamento >
+    marca o agendamento pelo ID > Editar Agendamento > Editar Alocação."""
+    _select_scheduling_in_agenda(driver, home_url, pickup_base, scheduling_date, scheduling_id, timeout)
     # O lápis só habilita quando o agendamento é editável (ex.: 'Agendamento Liberado').
     try:
         WebDriverWait(driver, EDITABLE_WAIT_SECONDS).until(

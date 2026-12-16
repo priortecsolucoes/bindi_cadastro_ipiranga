@@ -15,6 +15,7 @@ STATUS_ERROR = "ERRO"
 STATUS_REPORT_FAILED = "ERRO_RETORNO_PORTAL"
 STATUS_SIMULATED = "SIMULADO"
 STATUS_EDITED = "EDITADO"
+STATUS_DELETED = "EXCLUIDO"
 
 FIELDNAMES = [
     "processed_at", "trip_id", "pickup_base", "plate", "driver", "schedule_time", "load_date", "order_numbers", "scheduled_orders", "scheduling_id", "status", "detail",
@@ -67,6 +68,7 @@ class LogModule:
             f"({self._status_count[STATUS_SCHEDULED]} agendada(s), "
             f"{self._status_count[STATUS_CONFIRMED_WITHOUT_ID]} confirmada(s) sem ID, "
             f"{self._status_count[STATUS_EDITED]} editada(s), "
+            f"{self._status_count[STATUS_DELETED]} excluída(s), "
             f"{self._status_count[STATUS_NOT_SCHEDULED]} não programada(s), "
             f"{self._status_count[STATUS_REPORT_FAILED]} sem retorno ao portal, "
             f"{self._status_count[STATUS_SIMULATED]} simulada(s), "

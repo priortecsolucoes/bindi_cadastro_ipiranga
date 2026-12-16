@@ -12,7 +12,7 @@ from typing import Dict, List, Optional
 
 from Framework.InitModule import BotConfig
 from Framework.RPAFrameworkException import RPAFrameworkException
-from Utils.PortalClient import fetch_edit_trips, fetch_planned_trips
+from Utils.PortalClient import fetch_deletion_requests, fetch_edit_trips, fetch_planned_trips
 from Utils.TextUtils import normalize_text
 
 REQUIRED_JSON_FIELDS = ("base_retiro", "placa", "motorista", "horario", "pedidos")
@@ -50,7 +50,27 @@ def get_data(config: BotConfig) -> List[dict]:
         )
         edit_items.append(item)
     print(f"[OK] {len(edit_items)} agendamento(s) a editar na Ipiranga.")
-    return items + edit_items
+
+    deletion_items: List[dict] = []
+    for deletion in fetch_deletion_requests(config.portal_api_url, config.portal_api_token):
+        deletion_items.append(
+            {
+                "is_deletion": True,
+                "deletion_request_id": deletion["deletionRequestId"],
+                "trip_id": deletion.get("tripId"),
+                "scheduling_id": str(deletion.get("distributorReference") or "").strip(),
+                "pickup_base": config.pickup_base,
+                "plate": _normalize_plate(deletion.get("tractorPlate") or ""),
+                "driver": "",
+                "schedule_time": "",
+                "load_date": _format_date(deletion["loadDate"]),
+                "orders": [],
+                # Usuário do portal que excluiu o quadro: vai na justificativa da exclusão.
+                "requested_by": deletion.get("requestedBy"),
+            }
+        )
+    print(f"[OK] {len(deletion_items)} agendamento(s) a excluir na Ipiranga.")
+    return items + edit_items + deletion_items
 
 
 def _build_trip_item(config: BotConfig, trip: dict) -> Optional[dict]:
